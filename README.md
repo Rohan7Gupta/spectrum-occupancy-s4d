@@ -1,26 +1,16 @@
-# Predicting Spectrum Occupancy with a Small Causal Sequence Model
+# Predicting Spectrum Occupancy with a Small State-Space Model
 
-**DNN Challenge 2 — Team_Transformer** (Arnav Makarand Yadnopavit, Prajwal Nara, Rachana S, Rohan Gupta)
+A 49k-parameter causal sequence model (gated S4D + GRU, no attention) that predicts which of 6 sub-bands will be busy in the next time slot.
+**79.5% next-slot accuracy on a 2,000-sequence hidden test set.**
 
-A 49,221-parameter causal next-token predictor for 6-sub-band spectrum occupancy. Each token (0–63) packs six busy/idle bits, one per sub-band. The model predicts the next slot's token from the history so far. It reaches **78.35% top-1 accuracy** on 200 held-out validation sequences.
+## Problem
+
+- **Input:** sequences of 1024 slots; each slot is a token 0–63 packing 6 busy/idle bits
+- **Task:** causal next-token prediction, scored by top-1 accuracy on slots 32–1023
+- **Data:** 8,000 train / 1,000 val sequences
+- **Constraints:** ≤ 50,000 parameters, strict causality, training from scratch in ≤ 20 min on a Colab T4
 
 ## Architecture
-
-The 6 sub-bands are processed as 6 parallel streams that **share one set of weights**. Each stream sees the other bands through a band-relative window, so what the model learns about a transmitter on one band transfers to all bands.
-
-```
-tokens (B, L) → unpack 6 bits → band-relative window (±5) → Linear 22→40 + band embedding
-  → S4D block → BandMix → GRU block → S4D block → BandMix → S4D block → RMSNorm
-  → per-band busy scores  s·C  (factorised over bits)  +  joint 64-way correction  → logits (B, L, 64)
-```
-
-| Component | Params |
-|---|---|
-| Gated S4D blocks ×3 (RMSNorm → in-proj → causal conv(4) → S4D → SiLU gate → out-proj) | 23,040 |
-| GRU block (GRU 40→48, projection back to 40) | 14,920 |
-| BandMix ×2 (each band reads its neighbours and the band mean) | 7,396 |
-| Input and output layers | 3,865 |
-| **Total** | **49,221** |
 
 ```mermaid
 flowchart TD
@@ -40,7 +30,7 @@ flowchart TD
     O --> Y["Logits B × L × 64<br/>position t scores token t+1"]
 ```
 
-Inside each gated S4D block (temporal blocks fold the 6 bands into the batch, so weights are shared):
+**Gated S4D block:**
 
 ```mermaid
 flowchart LR
@@ -53,17 +43,16 @@ flowchart LR
     xin -->|residual| r
 ```
 
-Every operation is either per-slot or strictly causal in time: a left-padded convolution, a zero-padded FFT convolution and a forward-only GRU. So the output at slot *t* depends only on tokens 0..*t*.
-
-The output head computes `logits = s @ C + joint(mean_band(f))`, where `C` is the fixed ±1 bit-code table. On its own, the first term factorises exactly into six independent per-band Bernoullis. The joint term adds co-occurrence patterns between bands.
+| Component | Params |
+|---|---|
+| Input linear + band embedding | 1,160 |
+| Gated S4D blocks ×3 | 23,040 |
+| GRU block | 14,920 |
+| BandMix ×2 | 7,396 |
+| Final norm + bit head + joint head | 2,705 |
+| **Total** | **49,221** |
 
 ## Training
-
-- AdamW, peak lr 1.5e-2 with a 300-step warmup, and a **wall-clock-driven cosine** schedule that always ends exactly when the time budget runs out.
-- S4D dynamics (`log_dt`, `logA_re`, `A_im`) train at 0.1× lr with no weight decay.
-- **Crop curriculum:** random 512-slot windows for the first half of the budget, then full 1024-slot sequences.
-- Weight EMA (0.999), gradient clipping at 1.0, batch 32, fp32, `torch.compile`.
-- The model trains on `train.npz` + `val.npz[:800]`; the last 200 validation sequences are held out.
 
 ```mermaid
 flowchart TD
@@ -83,33 +72,53 @@ flowchart TD
     R -->|no| B
 ```
 
-| Step | Time (min) | Held-out acc | Held-out CE |
-|---|---|---|---|
-| 2,000 | 2.2 | 67.48% | 1.103 |
-| 8,000 | 8.4 | 75.40% | 0.854 |
-| 14,150 (final) | 19.8 | **78.35%** | **0.762** |
+| Setting | Value |
+|---|---|
+| Optimizer | AdamW, β = (0.9, 0.98) |
+| Peak LR | 1.5e-2 (S4D dynamics at 0.1×) |
+| Schedule | 300-step linear warmup → wall-clock cosine to 2% |
+| Weight decay | 0.05 (matrices only) |
+| Batch size | 32 sequences |
+| Crop curriculum | 512-slot crops for first 50% of budget, then full 1024 |
+| Gradient clipping | 1.0 |
+| EMA decay | 0.999 |
+| Precision / compile | fp32 / `torch.compile` |
+| Training data | train + val[:800]; val[800:] held out |
+| Hardware / time | Colab T4 / 18–20 min |
 
-Per-band bit accuracy is 95.2–96.1% across all six bands. 
+## Results
+
+Hidden test set (2,000 sequences): **79.54%** top-1 next-slot accuracy.
+
+| Sub-band | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| Bit accuracy | 96.1% | 95.5% | 95.3% | 95.4% | 95.2% | 95.6% |
+
+Training progress on the 200 held-out sequences:
+
+| Step | Time (min) | Accuracy | Cross-entropy |
+|---|---|---|---|
+| 2,000 | 2.2 | 67.5% | 1.103 |
+| 6,000 | 6.3 | 74.6% | 0.878 |
+| 10,000 | 11.1 | 76.8% | 0.811 |
+| 14,150 | 19.8 | 78.4% | 0.762 |
 
 ## Repository
 
 | File | Contents |
 |---|---|
-| `model.py` | `BandModel`: S4D, GRU, BandMix and the factorised head |
-| `train.py` | Training script (time-budgeted, writes `weights.pt`) |
-| `weights.pt` | Trained EMA weights (`state_dict`) |
+| `model.py` | `BandModel`: S4D, GRU, BandMix and output heads |
+| `train.py` | Time-budgeted training script |
+| `weights.pt` | Trained EMA weights |
+| `requirements.txt` | Python dependencies |
 
 ## Usage
 
-The challenge data (`train.npz`, `val.npz`) is not included.
-
 ```bash
-pip install torch numpy
-python train.py --data-dir path/to/data            # ~18 min budget; writes weights.pt
-python train.py --minutes 5 --no-use-val            # quick run that trains on train.npz only
+pip install -r requirements.txt
+python train.py --data-dir path/to/data            # writes weights.pt
+python train.py --minutes 5 --no-use-val            # quick run on train.npz only
 ```
-
-To load the trained model:
 
 ```python
 import torch
@@ -118,5 +127,20 @@ from model import build_model
 model = build_model()
 model.load_state_dict(torch.load("weights.pt"))
 model.eval()
-logits = model(x)      # x: (B, L) int64 tokens in 0..63  →  (B, L, 64); logits[:, t] scores x[:, t+1]
+logits = model(x)      # x: (B, L) int64 tokens 0..63 → (B, L, 64); logits[:, t] scores x[:, t+1]
 ```
+
+## Team
+
+| Member | GitHub |
+|---|---|
+| Arnav Makarand Yadnopavit | [@ArnavYadnopavit](https://github.com/ArnavYadnopavit) |
+| Prajwal Nara | [@naraprajwal](https://github.com/naraprajwal) |
+| Rachana S | |
+| Rohan Gupta | [@Rohan7Gupta](https://github.com/Rohan7Gupta) |
+
+Built for DNN Challenge 2 of [EE6380 Deep Learning](https://people.iith.ac.in/shashankvatedka/html/courses/2026/EE6380/DL_challenge2.html), IIT Hyderabad, 2026.
+
+---
+
+*This README was created with the help of [Claude](https://claude.ai) (Anthropic).*
