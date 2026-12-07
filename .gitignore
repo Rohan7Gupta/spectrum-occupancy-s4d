@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# challenge data and generated files (not redistributed)
+*.npz
+*.onnx
+*.onnx.data
+check_submission.py
